@@ -110,9 +110,9 @@ def sigma_all(procs, diagram, Enu, mN, n=1200):
     """Helicity-summed cross sections and derived quantities for one point.
 
     Returns a dict with: coh, pel, nel (cm^2 per nucleus), pel_pauli, nel_pauli (with the Pauli-blocking estimate),
-    pel_vis (p-el with proton kinetic energy above T_VIS).
+    pel_vis (p-el with proton kinetic energy above T_VIS), pel_vis_pauli (the same with the Pauli-blocking estimate).
     """
-    out = dict(coh=0.0, pel=0.0, nel=0.0, pel_pauli=0.0, nel_pauli=0.0, pel_vis=0.0)
+    out = dict(coh=0.0, pel=0.0, nel=0.0, pel_pauli=0.0, nel_pauli=0.0, pel_vis=0.0, pel_vis_pauli=0.0)
     for (regime, hel), proc in procs.items():
         Q2 = q2_grid(proc, Enu, mN, n)
         if Q2 is None:
@@ -128,40 +128,42 @@ def sigma_all(procs, diagram, Enu, mN, n=1200):
             out[key + "_pauli"] += integ(y * pauli_factor(Q2))
             if regime == "p-el":
                 out["pel_vis"] += integ(y * (Q2 / 2 / M_NUCLEON > T_VIS))
+                out["pel_vis_pauli"] += integ(y * pauli_factor(Q2) * (Q2 / 2 / M_NUCLEON > T_VIS))
     return out
 
-KEYS = ("coh", "pel", "nel", "pel_pauli", "nel_pauli", "pel_vis")
+KEYS = ("coh", "pel", "nel", "pel_pauli", "nel_pauli", "pel_vis")   # stored by default; older caches hold exactly these
+GRID_KEYS = ("mN", "E", "m_med")
 
 def scan_column(args):
     """Worker: all cross sections on an (m_N, E) grid for one mediator mass. Returns {key: array[m_N, E]}."""
-    mediator, m_med, nucleus, hnl_type, mN_grid, E_grid = args
+    mediator, m_med, nucleus, hnl_type, mN_grid, E_grid, keys = args
     procs, diagram = make_processes(mediator, m_med, nucleus=nucleus, hnl_type=hnl_type)
-    out = {k: np.zeros((len(mN_grid), len(E_grid))) for k in KEYS}
+    out = {k: np.zeros((len(mN_grid), len(E_grid))) for k in keys}
     for i, mN in enumerate(mN_grid):
         for j, E in enumerate(E_grid):
             res = sigma_all(procs, diagram, float(E), float(mN))
-            for k in KEYS:
+            for k in keys:
                 out[k][i, j] = res[k]
     return out
 
 
-def cached_scan(name, mediator, mN_grid, E_grid, m_med_grid=None, nucleus="Ar40", hnl_type="dirac", workers=8, cache_dir="data/scans"):
+def cached_scan(name, mediator, mN_grid, E_grid, m_med_grid=None, nucleus="Ar40", hnl_type="dirac", workers=8, cache_dir="data/scans", keys=KEYS):
     """Cross sections on a (m_med, m_N, E) grid, or (m_N, E) if the mediator has no mass to scan. Cached as .npz.
 
-    Returns a dict with the grids and, for each key in KEYS, an array of cm^2 per nucleus.
+    Returns a dict with the grids and, for each key in `keys` (any outputs of `sigma_all`), an array of cm^2 per nucleus.
     """
     os.makedirs(cache_dir, exist_ok=True)
     path = os.path.join(cache_dir, name + ".npz")
     if os.path.exists(path):
         return dict(np.load(path))
     masses = [None] if m_med_grid is None else list(m_med_grid)
-    jobs = [(mediator, m, nucleus, hnl_type, np.asarray(mN_grid), np.asarray(E_grid)) for m in masses]
+    jobs = [(mediator, m, nucleus, hnl_type, np.asarray(mN_grid), np.asarray(E_grid), tuple(keys)) for m in masses]
     if len(jobs) == 1 or workers <= 1:
         cols = [scan_column(j) for j in jobs]
     else:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             cols = list(pool.map(scan_column, jobs))
-    out = {k: (cols[0][k] if m_med_grid is None else np.stack([c[k] for c in cols])) for k in KEYS}
+    out = {k: (cols[0][k] if m_med_grid is None else np.stack([c[k] for c in cols])) for k in keys}
     out.update(mN=np.asarray(mN_grid), E=np.asarray(E_grid))
     if m_med_grid is not None:
         out["m_med"] = np.asarray(m_med_grid)
@@ -174,4 +176,4 @@ def flux_average(scan, flux):
     E = scan["E"]
     w = np.asarray(flux(E), dtype=float)
     norm = np.trapezoid(w, E)
-    return {k: np.trapezoid(scan[k] * w, E, axis=-1) / norm for k in KEYS}
+    return {k: np.trapezoid(scan[k] * w, E, axis=-1) / norm for k in scan if k not in GRID_KEYS}
